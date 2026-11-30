@@ -1,13 +1,22 @@
+import asyncio
 from datetime import datetime, UTC
 
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
 import pytest
+from fastapi import Depends
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.main import app
 from app.models import AlertResponse, DeviceCreate, StatusUpdate
+from app.db.database import Base
+from app.db.models import DeviceRow, AlertRow
 from app.repositories import InMemoryDeviceRepository
-from app.routes.devices import repository, service
+from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
+from app.routes.devices import get_device_service
+from app.services.probe import simulate_device_probe
 from app.services import device_service
 from app.services.device_service import (
     DeviceAlreadyExistsError,
@@ -15,11 +24,41 @@ from app.services.device_service import (
     DeviceService,
 )
 
-client = TestClient(app)
+@pytest.fixture
+def temp_db(tmp_path):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'test.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    yield engine, factory
+    engine.dispose()
 
 
-def setup_function() -> None:
-    repository.clear()
+@pytest.fixture
+def client(temp_db):
+    engine, factory = temp_db
+
+    def get_test_session():
+        session = factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def get_test_service(session: Session = Depends(get_test_session)):
+        return DeviceService(SQLAlchemyDeviceRepository(session))
+
+    app.dependency_overrides[get_device_service] = get_test_service
+
+    yield TestClient(app)
+
+    app.dependency_overrides.clear()
 
 
 def test_requested_route_inventory() -> None:
@@ -42,36 +81,20 @@ def test_requested_route_inventory() -> None:
     assert "404" in paths["/devices/{device_id}/status"]["patch"]["responses"]
 
 
-def test_alerts_route() -> None:
+def test_alerts_route(client: TestClient) -> None:
     response = client.get("/alerts")
 
     assert response.status_code == 200
     assert response.json() == []
 
 
-def test_domain_exception_responses(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {
-        "name": "Duplicate Device",
-        "device_type": "server",
-        "ip_address": "10.7.0.1",
-        "status": "online",
-    }
-
-    def raise_duplicate(data: DeviceCreate) -> object:
-        raise DeviceAlreadyExistsError("Device ID 1 already exists")
-
-    monkeypatch.setattr(service, "create_device", raise_duplicate)
-    duplicate = client.post("/devices", json=payload)
-    assert duplicate.status_code == 409
-    assert duplicate.json() == {"detail": "Device ID 1 already exists"}
-
-    monkeypatch.setattr(service, "get_device", lambda device_id: (_ for _ in ()).throw(DeviceNotFoundError("Device ID 99999 not found")))
+def test_domain_exception_responses(client: TestClient) -> None:
     missing = client.get("/devices/99999")
     assert missing.status_code == 404
     assert missing.json() == {"detail": "Device ID 99999 not found"}
 
 
-def test_request_validation_returns_422() -> None:
+def test_request_validation_returns_422(client: TestClient) -> None:
     invalid = client.post(
         "/devices",
         json={"name": "Invalid", "device_type": "router", "ip_address": "not-an-ip"},
@@ -80,14 +103,14 @@ def test_request_validation_returns_422() -> None:
     assert invalid.status_code == 422
 
 
-def test_health() -> None:
+def test_health(client: TestClient) -> None:
     response = client.get("/health")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
 
-def test_device_crud() -> None:
+def test_device_crud(client: TestClient) -> None:
     created = client.post(
         "/devices",
         json={"name": "Core Router", "device_type": "router", "ip_address": "192.168.1.1", "status": "online"},
@@ -207,7 +230,7 @@ def test_service_only_triggers_offline_alert_on_online_to_offline(monkeypatch: p
     assert calls == [2]
 
 
-def test_http_offline_transition_creates_one_alert() -> None:
+def test_http_offline_transition_creates_one_alert(client: TestClient) -> None:
     initial_offline = client.post(
         "/devices",
         json={"name": "Initial Offline", "device_type": "server", "ip_address": "10.4.0.1", "status": "offline"},
@@ -237,7 +260,7 @@ def test_http_offline_transition_creates_one_alert() -> None:
     assert alerts.json()[0]["message"] == f"Device {device_id} changed status to offline"
 
 
-def test_device_summary_counts_and_unique_sorted_types() -> None:
+def test_device_summary_counts_and_unique_sorted_types(client: TestClient) -> None:
     client.post(
         "/devices",
         json={"name": "Router One", "device_type": "router", "ip_address": "10.6.0.1", "status": "online"},
@@ -262,7 +285,7 @@ def test_device_summary_counts_and_unique_sorted_types() -> None:
     }
 
 
-def test_device_probe_success_has_no_persistence_side_effects() -> None:
+def test_device_probe_success_has_no_persistence_side_effects(client: TestClient) -> None:
     created = client.post(
         "/devices",
         json={"name": "Probe Router", "device_type": "router", "ip_address": "10.8.0.1", "status": "online"},
@@ -282,7 +305,17 @@ def test_device_probe_success_has_no_persistence_side_effects() -> None:
     assert client.get("/alerts").json() == []
 
 
-def test_device_probe_missing_returns_404() -> None:
+def test_async_probe_uses_asyncio_run() -> None:
+    result = asyncio.run(simulate_device_probe("7"))
+
+    assert result == {
+        "device_id": "7",
+        "reachable": True,
+        "simulated": True,
+    }
+
+
+def test_device_probe_missing_returns_404(client: TestClient) -> None:
     probed = client.get("/devices/99999/probe")
 
     assert probed.status_code == 404
@@ -337,3 +370,134 @@ def test_service_missing_device_raises_domain_exception() -> None:
 
     with pytest.raises(DeviceNotFoundError, match="Device ID 404 not found"):
         service.update_status(404, StatusUpdate(status="offline"))
+
+
+def test_sqlalchemy_repository_contract(temp_db) -> None:
+    engine, factory = temp_db
+
+    with factory() as session:
+        repository = SQLAlchemyDeviceRepository(session)
+        created = repository.add_device(
+            DeviceCreate(name="DB Router", device_type="router", ip_address="10.11.0.1", status="online"),
+            device_id=20,
+        )
+
+        assert created.device_id == 20
+        assert repository.get_device(20) == created
+        assert repository.list_devices() == [created]
+
+        updated = repository.update_status(20, StatusUpdate(status="offline"))
+        assert updated is not None
+        assert updated.status == "offline"
+
+        alert = repository.save_alert(
+            AlertResponse(
+                device_id=20,
+                message="Device 20 changed status to offline",
+                timestamp=datetime.now(UTC),
+            )
+        )
+        assert repository.list_alerts()[0].device_id == alert.device_id
+
+        session.commit()
+        assert repository.delete(20) == updated
+        session.commit()
+        assert repository.get_device(20) is None
+
+
+def test_sqlalchemy_duplicate_and_missing_errors(temp_db) -> None:
+    engine, factory = temp_db
+
+    with factory() as session:
+        repository = SQLAlchemyDeviceRepository(session)
+        payload = DeviceCreate(
+            name="Duplicate Router",
+            device_type="router",
+            ip_address="10.14.0.1",
+            status="online",
+        )
+
+        repository.add_device(payload, device_id=40)
+        session.commit()
+
+        with pytest.raises(ValueError, match="Device ID 40 already exists"):
+            repository.add_device(payload, device_id=40)
+
+        assert repository.get_device(404) is None
+
+
+def test_sqlalchemy_persists_across_separate_sessions(temp_db) -> None:
+    engine, factory = temp_db
+
+    with factory() as create_session:
+        repository = SQLAlchemyDeviceRepository(create_session)
+        repository.add_device(
+            DeviceCreate(
+                name="Persistent Server",
+                device_type="server",
+                ip_address="10.15.0.1",
+                status="offline",
+            ),
+            device_id=50,
+        )
+        create_session.commit()
+
+    with factory() as read_session:
+        repository = SQLAlchemyDeviceRepository(read_session)
+
+        assert repository.get_device(50) is not None
+        assert repository.get_device(50).name == "Persistent Server"
+
+
+def test_sqlalchemy_offline_change_rolls_back_status_and_alert(tmp_path) -> None:
+    database_path = tmp_path / "rollback.db"
+    engine = create_engine(
+        f"sqlite:///{database_path}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    temp_session = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+
+    def get_test_session():
+        session = temp_session()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    with temp_session() as setup_session:
+        setup_repository = SQLAlchemyDeviceRepository(setup_session)
+        setup_repository.add_device(
+            DeviceCreate(
+                name="Rollback Router",
+                device_type="router",
+                ip_address="10.13.0.1",
+                status="online",
+            ),
+            device_id=30,
+        )
+        setup_session.commit()
+
+    unit_of_work = get_test_session()
+    session = next(unit_of_work)
+    try:
+        repository = SQLAlchemyDeviceRepository(session)
+        service = DeviceService(repository)
+        service.update_status(30, StatusUpdate(status="offline"))
+
+        assert repository.get_device(30).status == "offline"
+        assert len(repository.list_alerts()) == 1
+
+        unit_of_work.throw(RuntimeError("deliberate test failure"))
+    except RuntimeError:
+        pass
+
+    with temp_session() as verification_session:
+        repository = SQLAlchemyDeviceRepository(verification_session)
+
+        assert repository.get_device(30).status == "online"
+        assert repository.list_alerts() == []

@@ -1,5 +1,5 @@
 from app.events import DeviceEvent, create_offline_alert, device_events
-from app.models import DeviceCreate, DeviceResponse, DeviceSummary, StatusUpdate
+from app.models import AlertResponse, DeviceCreate, DeviceResponse, DeviceSummary, StatusUpdate
 from app.repositories.contracts import DeviceRepository
 
 
@@ -44,6 +44,9 @@ class DeviceService:
 
     def list(self) -> list[DeviceResponse]:
         return self._repository.list_devices()
+
+    def list_alerts(self) -> list[AlertResponse]:
+        return self._repository.list_alerts()
 
     def get_device_summary(self) -> DeviceSummary:
         devices = self._repository.list_devices()
