@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import datetime, UTC
 
 from sqlalchemy import create_engine
@@ -17,6 +18,7 @@ from app.repositories import InMemoryDeviceRepository
 from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
 from app.routes.devices import get_device_service
 from app.services.probe import simulate_device_probe
+from app.logging_config import configure_logging
 from app.services import device_service
 from app.services.device_service import (
     DeviceAlreadyExistsError,
@@ -303,6 +305,38 @@ def test_device_probe_success_has_no_persistence_side_effects(client: TestClient
     }
     assert client.get(f"/devices/{device_id}").json()["status"] == "online"
     assert client.get("/alerts").json() == []
+
+
+def test_logging_configuration_is_idempotent() -> None:
+    configure_logging()
+    configure_logging()
+
+    logger = logging.getLogger("netpulse")
+    assert logger.level == logging.INFO
+
+
+def test_service_logs_registration_and_unknown_device(caplog: pytest.LogCaptureFixture) -> None:
+    repository = InMemoryDeviceRepository()
+    service = DeviceService(repository)
+
+    logger = logging.getLogger("netpulse.service")
+    logger.handlers = [caplog.handler]
+    logger.propagate = False
+
+    with caplog.at_level(logging.INFO, logger="netpulse.service"):
+        service.register(
+            81,
+            DeviceCreate(name="Logged Router", device_type="router", ip_address="10.16.0.1"),
+        )
+
+    assert "device_registered device_id=81" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="netpulse.service"):
+        with pytest.raises(DeviceNotFoundError):
+            service.get(999)
+
+    assert "unknown_device_requested device_id=999" in caplog.text
 
 
 def test_async_probe_uses_asyncio_run() -> None:

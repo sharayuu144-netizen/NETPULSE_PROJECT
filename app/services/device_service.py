@@ -1,6 +1,11 @@
+import logging
+
 from app.events import DeviceEvent, create_offline_alert, device_events
 from app.models import AlertResponse, DeviceCreate, DeviceResponse, DeviceSummary, StatusUpdate
 from app.repositories.contracts import DeviceRepository
+
+
+logger = logging.getLogger("netpulse.service")
 
 
 class DeviceAlreadyExistsError(Exception):
@@ -37,6 +42,7 @@ class DeviceService:
         except ValueError as exc:
             raise DeviceAlreadyExistsError(str(exc)) from exc
 
+        logger.info("device_registered device_id=%d", device.device_id)
         device_events.publish(
             DeviceEvent("device.created", device.device_id, device.model_dump())
         )
@@ -67,12 +73,14 @@ class DeviceService:
     def get(self, device_id: int) -> DeviceResponse:
         device = self._repository.get_device(device_id)
         if device is None:
+            logger.warning("unknown_device_requested device_id=%d", device_id)
             raise DeviceNotFoundError(f"Device ID {device_id} not found")
         return device
 
     def update_status(self, device_id: int, data: StatusUpdate) -> DeviceResponse:
         current = self._repository.get_device(device_id)
         if current is None:
+            logger.warning("unknown_device_requested device_id=%d", device_id)
             raise DeviceNotFoundError(f"Device ID {device_id} not found")
 
         was_online = current.status == "online"
