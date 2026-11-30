@@ -5,6 +5,26 @@ import structlog
 
 
 CONFIGURED = False
+SENSITIVE_FIELDS = {"password", "token", "api_key", "authorization", "secret"}
+
+
+def redact_sensitive_fields(logger, method_name, event_dict):
+    def redact(value):
+        if isinstance(value, dict):
+            return {
+                key: "***" if str(key).lower() in SENSITIVE_FIELDS else redact(nested)
+                for key, nested in value.items()
+            }
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        return value
+
+    redacted = redact(event_dict)
+    event_dict.clear()
+    event_dict.update(redacted)
+    event_dict.pop("exc_info", None)
+    event_dict.pop("exception", None)
+    return event_dict
 
 
 def configure_logging() -> None:
@@ -24,6 +44,7 @@ def configure_logging() -> None:
             structlog.contextvars.merge_contextvars,
             structlog.stdlib.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
+            redact_sensitive_fields,
             structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
         ],
         wrapper_class=structlog.stdlib.BoundLogger,
@@ -34,6 +55,7 @@ def configure_logging() -> None:
     processor_formatter = structlog.stdlib.ProcessorFormatter(
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            redact_sensitive_fields,
             structlog.processors.JSONRenderer(),
         ],
     )

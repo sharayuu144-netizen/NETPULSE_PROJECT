@@ -1,5 +1,8 @@
 import asyncio
+import io
+import json
 import logging
+import re
 from datetime import datetime, UTC
 
 from sqlalchemy import create_engine
@@ -8,23 +11,43 @@ from sqlalchemy.orm import Session, sessionmaker
 import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
+from fastapi import Request
 from pydantic import ValidationError
 
 from app.main import app
 from app.models import AlertResponse, DeviceCreate, StatusUpdate
-from app.db.database import Base
+from app.db.database import Base, get_session
 from app.db.models import DeviceRow, AlertRow
 from app.repositories import InMemoryDeviceRepository
 from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
 from app.routes.devices import get_device_service
 from app.services.probe import simulate_device_probe
-from app.logging_config import configure_logging
+from app.logging_config import configure_logging, redact_sensitive_fields
+from app.middleware.request_id import request_id_middleware
 from app.services import device_service
 from app.services.device_service import (
     DeviceAlreadyExistsError,
     DeviceNotFoundError,
     DeviceService,
 )
+
+def capture_netpulse_json():
+    configure_logging()
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    formatter = logging.getLogger("netpulse").handlers[0].formatter
+    handler.setFormatter(formatter)
+
+    netpulse = logging.getLogger("netpulse")
+    netpulse.handlers = [handler]
+    netpulse.propagate = False
+    for name in ("netpulse.service", "netpulse.event", "netpulse.exception", "netpulse.middleware"):
+        child = logging.getLogger(name)
+        child.handlers = []
+        child.propagate = True
+
+    return stream
+
 
 @pytest.fixture
 def temp_db(tmp_path):
@@ -41,6 +64,7 @@ def temp_db(tmp_path):
 @pytest.fixture
 def client(temp_db):
     engine, factory = temp_db
+    configure_logging()
 
     def get_test_session():
         session = factory()
@@ -53,10 +77,7 @@ def client(temp_db):
         finally:
             session.close()
 
-    def get_test_service(session: Session = Depends(get_test_session)):
-        return DeviceService(SQLAlchemyDeviceRepository(session))
-
-    app.dependency_overrides[get_device_service] = get_test_service
+    app.dependency_overrides[get_session] = get_test_session
 
     yield TestClient(app)
 
@@ -339,9 +360,162 @@ def test_service_logs_registration_and_unknown_device(caplog: pytest.LogCaptureF
         with pytest.raises(DeviceNotFoundError):
             service.get(999)
 
-    assert "'event': 'device_not_found'" in caplog.text
-    assert "'device_id': 999" in caplog.text
-    assert "'level': 'warning'" in caplog.text
+    assert "device_not_found" not in caplog.text
+    logger.handlers = []
+    logger.propagate = True
+
+
+def test_redaction_masks_sensitive_fields() -> None:
+    event = {
+        "token": "DEMO-DO-NOT-USE",
+        "device_id": "RTRTEST",
+        "Authorization": "Bearer DEMO-DO-NOT-USE",
+    }
+
+    redacted = redact_sensitive_fields(None, None, event)
+
+    assert redacted["token"] == "***"
+    assert redacted["device_id"] == "RTRTEST"
+    assert redacted["Authorization"] == "***"
+
+
+def test_request_id_supplied_generated_and_invalid(client: TestClient) -> None:
+    stream = capture_netpulse_json()
+    supplied = client.get("/health", headers={"X-Request-ID": "lab-trace-401"})
+    assert supplied.headers["X-Request-ID"] == "lab-trace-401"
+
+    generated = client.get("/health")
+    generated_id = generated.headers["X-Request-ID"]
+    assert re.fullmatch(r"[0-9a-f]{32}", generated_id)
+
+    invalid = client.get("/health", headers={"X-Request-ID": "bad value/secret"})
+    invalid_id = invalid.headers["X-Request-ID"]
+    assert invalid_id != "bad value/secret"
+    assert re.fullmatch(r"[0-9a-f]{32}", invalid_id)
+
+    lines = [line for line in stream.getvalue().splitlines() if line.strip().startswith("{")]
+    events = [json.loads(line) for line in lines]
+
+    completed = [event for event in events if event.get("event") == "request_completed"]
+    assert len(completed) >= 3
+    assert any(event.get("request_id") == "lab-trace-401" for event in completed)
+    assert all("timestamp" in event and "level" in event for event in completed)
+
+
+def test_domain_error_warning_and_request_completion(client: TestClient) -> None:
+    stream = capture_netpulse_json()
+    payload = {
+        "name": "Duplicate Router",
+        "device_type": "router",
+        "ip_address": "10.17.0.1",
+        "status": "online",
+    }
+    class DuplicateService:
+        def create_device(self, data):
+            raise DeviceAlreadyExistsError("Device ID 1 already exists")
+
+    app.dependency_overrides[get_device_service] = lambda: DuplicateService()
+    duplicate = client.post("/devices", json=payload, headers={"X-Request-ID": "duplicate-trace-1"})
+    app.dependency_overrides.pop(get_device_service, None)
+    assert duplicate.status_code == 409
+
+    missing = client.get("/devices/99999", headers={"X-Request-ID": "missing-trace-1"})
+    assert missing.status_code == 404
+
+    lines = [line for line in stream.getvalue().splitlines() if line.strip().startswith("{")]
+    events = [json.loads(line) for line in lines]
+
+    warnings = [
+        event for event in events
+        if event.get("event") == "domain_error"
+        and event.get("error_type") == "device_not_found"
+        and event.get("request_id") == "missing-trace-1"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["level"] == "warning"
+    assert warnings[0]["device_id"] == 99999
+
+    duplicate_warnings = [
+        event for event in events
+        if event.get("event") == "domain_error"
+        and event.get("error_type") == "device_already_exists"
+        and event.get("request_id") == "duplicate-trace-1"
+    ]
+    assert len(duplicate_warnings) == 1
+    assert duplicate_warnings[0]["level"] == "warning"
+
+
+def test_unexpected_exception_logs_error_and_one_completion() -> None:
+    stream = capture_netpulse_json()
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/health",
+            "headers": [(b"x-request-id", b"lab-error-1")],
+            "query_string": b"token=DO-NOT-LOG",
+            "server": ("test", 80),
+            "scheme": "http",
+            "root_path": "",
+            "app": app,
+        }
+    )
+
+    async def failing_call_next(request):
+        raise RuntimeError("raw secret-like exception text")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(request_id_middleware(request, failing_call_next))
+
+    lines = [line for line in stream.getvalue().splitlines() if line.strip().startswith("{")]
+    events = [json.loads(line) for line in lines]
+
+    errors = [event for event in events if event.get("event") == "unhandled_exception"]
+    completions = [event for event in events if event.get("event") == "request_completed"]
+
+    assert len(errors) == 1
+    assert errors[0]["level"] == "error"
+    assert errors[0]["exception_type"] == "RuntimeError"
+    assert "stack_trace" in errors[0]
+    assert "raw secret-like exception text" not in json.dumps(errors[0])
+    assert "token=DO-NOT-LOG" not in json.dumps(events)
+    assert len(completions) == 1
+
+
+def test_lab_trace_offline_workflow_events(client: TestClient) -> None:
+    stream = capture_netpulse_json()
+    created = client.post(
+        "/devices",
+        json={"name":"Trace Router", "device_type":"router", "ip_address":"10.18.0.1", "status":"online"},
+        headers={"X-Request-ID":"lab-trace-401"},
+    )
+    assert created.status_code == 201
+    device_id = created.json()["device_id"]
+
+    first = client.patch(
+        f"/devices/{device_id}/status",
+        json={"status":"offline"},
+        headers={"X-Request-ID":"lab-trace-401"},
+    )
+    repeated = client.patch(
+        f"/devices/{device_id}/status",
+        json={"status":"offline"},
+        headers={"X-Request-ID":"lab-trace-401"},
+    )
+    assert first.status_code == 200
+    assert repeated.status_code == 200
+
+    lines = [line for line in stream.getvalue().splitlines() if line.strip().startswith("{")]
+    events = [json.loads(line) for line in lines]
+
+    status_events = [event for event in events if event.get("event") == "device_status_changed" and event.get("request_id") == "lab-trace-401"]
+    alert_events = [event for event in events if event.get("event") == "offline_alert_created" and event.get("request_id") == "lab-trace-401"]
+    completed = [event for event in events if event.get("event") == "request_completed" and event.get("request_id") == "lab-trace-401"]
+
+    assert len(status_events) == 2
+    assert len(alert_events) == 1
+    assert len(completed) >= 3
+    assert len(client.get("/alerts", headers={"X-Request-ID":"lab-trace-401"}).json()) == 1
 
 
 def test_async_probe_uses_asyncio_run() -> None:

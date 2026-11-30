@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, UTC
 from typing import Any, Protocol
 
+import structlog
+
 from app.models import AlertResponse
 
 
@@ -31,6 +33,9 @@ class AlertRepository(Protocol):
         ...
 
 
+logger = structlog.get_logger("netpulse.event")
+
+
 def create_offline_alert(repository: AlertRepository, device_id: int) -> None:
     alert = AlertResponse(
         device_id=device_id,
@@ -38,6 +43,7 @@ def create_offline_alert(repository: AlertRepository, device_id: int) -> None:
         timestamp=datetime.now(UTC),
     )
     repository.save_alert(alert)
+    logger.info("offline_alert_created", device_id=device_id)
 
 
 device_events = DeviceEventBus()

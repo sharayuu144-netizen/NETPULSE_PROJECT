@@ -25,6 +25,10 @@ class DeviceService:
         data: DeviceCreate | int,
         device_id: int | DeviceCreate | None = None,
     ) -> DeviceResponse:
+        logger.info(
+            "device_registration_requested",
+            device_id=device_id if isinstance(device_id, int) else None,
+        )
         if isinstance(data, int):
             if not isinstance(device_id, DeviceCreate):
                 raise TypeError("register(id, data) requires a DeviceCreate payload")
@@ -73,14 +77,12 @@ class DeviceService:
     def get(self, device_id: int) -> DeviceResponse:
         device = self._repository.get_device(device_id)
         if device is None:
-            logger.warning("device_not_found", device_id=device_id)
             raise DeviceNotFoundError(f"Device ID {device_id} not found")
         return device
 
     def update_status(self, device_id: int, data: StatusUpdate) -> DeviceResponse:
         current = self._repository.get_device(device_id)
         if current is None:
-            logger.warning("device_not_found", device_id=device_id)
             raise DeviceNotFoundError(f"Device ID {device_id} not found")
 
         was_online = current.status == "online"
@@ -88,6 +90,7 @@ class DeviceService:
         if device is None:
             raise DeviceNotFoundError(f"Device ID {device_id} not found")
 
+        logger.info("device_status_changed", device_id=device_id, status=device.status)
         if was_online and device.status == "offline":
             create_offline_alert(self._repository, device_id)
 
