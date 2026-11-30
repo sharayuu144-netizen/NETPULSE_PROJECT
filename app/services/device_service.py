@@ -1,0 +1,106 @@
+from app.events import DeviceEvent, create_offline_alert, device_events
+from app.models import DeviceCreate, DeviceResponse, DeviceSummary, StatusUpdate
+from app.repositories.contracts import DeviceRepository
+
+
+class DeviceAlreadyExistsError(Exception):
+    pass
+
+
+class DeviceNotFoundError(Exception):
+    pass
+
+
+class DeviceService:
+    def __init__(self, repository: DeviceRepository) -> None:
+        self._repository = repository
+
+    def register(
+        self,
+        data: DeviceCreate | int,
+        device_id: int | DeviceCreate | None = None,
+    ) -> DeviceResponse:
+        if isinstance(data, int):
+            if not isinstance(device_id, DeviceCreate):
+                raise TypeError("register(id, data) requires a DeviceCreate payload")
+            explicit_id = data
+            payload = device_id
+        else:
+            payload = data
+            explicit_id = device_id if isinstance(device_id, int) else None
+
+        if explicit_id is not None and self._repository.get_device(explicit_id) is not None:
+            raise DeviceAlreadyExistsError(f"Device ID {explicit_id} already exists")
+
+        try:
+            device = self._repository.add_device(payload, device_id=explicit_id)
+        except ValueError as exc:
+            raise DeviceAlreadyExistsError(str(exc)) from exc
+
+        device_events.publish(
+            DeviceEvent("device.created", device.device_id, device.model_dump())
+        )
+        return device
+
+    def list(self) -> list[DeviceResponse]:
+        return self._repository.list_devices()
+
+    def get_device_summary(self) -> DeviceSummary:
+        devices = self._repository.list_devices()
+        counts = {"online": 0, "offline": 0}
+        unique_types: set[str] = set()
+
+        for device in devices:
+            counts[device.status] += 1
+            unique_types.add(device.device_type)
+
+        return DeviceSummary(
+            total_devices=len(devices),
+            online_count=counts["online"],
+            offline_count=counts["offline"],
+            device_types=sorted(unique_types),
+        )
+
+    def get(self, device_id: int) -> DeviceResponse:
+        device = self._repository.get_device(device_id)
+        if device is None:
+            raise DeviceNotFoundError(f"Device ID {device_id} not found")
+        return device
+
+    def update_status(self, device_id: int, data: StatusUpdate) -> DeviceResponse:
+        current = self._repository.get_device(device_id)
+        if current is None:
+            raise DeviceNotFoundError(f"Device ID {device_id} not found")
+
+        was_online = current.status == "online"
+        device = self._repository.update_status(device_id, data)
+        if device is None:
+            raise DeviceNotFoundError(f"Device ID {device_id} not found")
+
+        if was_online and device.status == "offline":
+            create_offline_alert(self._repository, device_id)
+
+        device_events.publish(
+            DeviceEvent("device.updated", device.device_id, device.model_dump())
+        )
+        return device
+
+    def list_devices(self) -> list[DeviceResponse]:
+        return self.list()
+
+    def get_device(self, device_id: int) -> DeviceResponse:
+        return self.get(device_id)
+
+    def create_device(self, data: DeviceCreate) -> DeviceResponse:
+        return self.register(data)
+
+    def update_device(self, device_id: int, data: StatusUpdate) -> DeviceResponse:
+        return self.update_status(device_id, data)
+
+    def delete_device(self, device_id: int) -> DeviceResponse | None:
+        device = self._repository.delete(device_id)
+        if device is not None:
+            device_events.publish(
+                DeviceEvent("device.deleted", device.device_id, device.model_dump())
+            )
+        return device
