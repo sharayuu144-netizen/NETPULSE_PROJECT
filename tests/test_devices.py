@@ -329,14 +329,19 @@ def test_service_logs_registration_and_unknown_device(caplog: pytest.LogCaptureF
             DeviceCreate(name="Logged Router", device_type="router", ip_address="10.16.0.1"),
         )
 
-    assert "device_registered device_id=81" in caplog.text
+    assert "'event': 'device_registered'" in caplog.text
+    assert "'device_id': 81" in caplog.text
+    assert "'level': 'info'" in caplog.text
+    assert "'timestamp':" in caplog.text
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="netpulse.service"):
         with pytest.raises(DeviceNotFoundError):
             service.get(999)
 
-    assert "unknown_device_requested device_id=999" in caplog.text
+    assert "'event': 'device_not_found'" in caplog.text
+    assert "'device_id': 999" in caplog.text
+    assert "'level': 'warning'" in caplog.text
 
 
 def test_async_probe_uses_asyncio_run() -> None:
