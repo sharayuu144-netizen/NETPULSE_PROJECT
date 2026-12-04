@@ -63,9 +63,13 @@ python manage.py seed_devices
 
 The command uses `get_or_create` keyed by `device_id`, so it never overwrites an existing record. It reports created, already-existing, and current total counts. With a fresh database, expect 15 devices: 5 Routers, 5 Switches, 5 Servers; 11 Online and 4 Offline across 5 locations. Existing learner records are preserved, so totals can be higher or seeded records with matching IDs retain their current values.
 
+## Inventory dashboard
+
+Open http://127.0.0.1:8000/ to see global device totals and the inventory. Search matches device ID, name, IP address, or location; status and device-type filters can be combined with search. Summary cards always show global totals, while filters apply to the inventory list. Use **Add Device** to open Django Admin's add form; Django Admin authentication is required.
+
 ## Django MTV
 
-Django follows Model-Template-View (MTV): the Model defines data and ORM behavior, a Template renders HTML, and a View selects data and returns a response. Django's URL configuration routes requests to views. This project currently exposes Django Admin and does not include a custom inventory dashboard template or view.
+Django follows Model-Template-View (MTV): the Model defines data and ORM behavior, a Template renders HTML, and a View selects data and returns a response. Django's URL configuration routes the dashboard and admin requests to their views.
 
 ## Migrations and checks
 
@@ -109,4 +113,4 @@ Screenshot checklist:
 - Capture `/admin/` after signing in, showing the Devices changelist and Add device action.
 - Capture an admin search and a device-type/status filter result.
 - Capture the Add device form or a saved device row if demonstrating CRUD.
-- This project has no custom dashboard at `/`; do not expect dashboard totals, location cards, or inventory filters unless a separate dashboard has been added.
+- Capture `/` showing the summary cards and inventory. With a fresh database after seeding, expect 15 total, 11 Online, 4 Offline, and 5 locations.

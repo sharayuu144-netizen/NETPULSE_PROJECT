@@ -179,3 +179,43 @@ class SeedDevicesCommandTests(TestCase):
 		self.assertEqual(existing_seed_id.status, Device.Status.OFFLINE)
 		self.assertEqual(unrelated.device_name, "Learner-only device")
 		self.assertEqual(Device.objects.count(), 16)
+
+
+class DashboardTests(TestCase):
+	def setUp(self):
+		from django.core.management import call_command
+
+		call_command("seed_devices", verbosity=0)
+
+	def test_dashboard_shows_global_totals_and_add_device_link(self):
+		response = self.client.get(reverse("dashboard"))
+
+		self.assertEqual(response.status_code, 200)
+		self.assertEqual(
+			response.context["summary"],
+			{"total": 15, "online": 11, "offline": 4, "locations": 5},
+		)
+		self.assertContains(response, reverse("admin:devices_device_add"))
+		self.assertContains(response, "Add Device")
+
+	def test_dashboard_search_status_and_type_filters_combine(self):
+		response = self.client.get(
+			reverse("dashboard"),
+			{"q": "core", "status": Device.Status.ONLINE, "device_type": Device.DeviceType.SWITCH},
+		)
+
+		self.assertEqual(response.status_code, 200)
+		self.assertContains(response, "Chennai Core Switch")
+		self.assertNotContains(response, "Chennai Core Router")
+		self.assertEqual(response.context["devices"].count(), 1)
+
+	def test_dashboard_status_filter_shows_matching_inventory_only(self):
+		response = self.client.get(
+			reverse("dashboard"),
+			{"status": Device.Status.OFFLINE},
+		)
+
+		self.assertEqual(response.status_code, 200)
+		self.assertEqual(response.context["devices"].count(), 4)
+		self.assertContains(response, "Offline")
+		self.assertNotContains(response, "Bengaluru Branch Gateway")
