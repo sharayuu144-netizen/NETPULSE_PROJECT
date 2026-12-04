@@ -5,7 +5,7 @@ import logging
 import re
 from datetime import datetime, UTC
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 import pytest
@@ -30,6 +30,108 @@ from app.services.device_service import (
     DeviceNotFoundError,
     DeviceService,
 )
+from scripts import seed_devices
+from scripts import seed_demo_alerts
+
+
+def test_seed_exact_devices_and_repeat_run(temp_db):
+    _, factory = temp_db
+    expected = [
+        ("Cisco-Core-Router-01", "router", "192.168.60.11", "online"),
+        ("Branch-Router-02", "router", "192.168.60.12", "offline"),
+        ("Office-Router-03", "router", "192.168.60.13", "online"),
+        ("Edge-Router-04", "router", "192.168.60.14", "online"),
+        ("Lab-Router-05", "router", "192.168.60.15", "offline"),
+        ("Cisco-Edge-Switch-01", "switch", "10.20.60.21", "online"),
+        ("Floor-Switch-02", "switch", "10.20.60.22", "online"),
+        ("Branch-Switch-03", "switch", "10.20.60.23", "offline"),
+        ("Lab-Switch-04", "switch", "10.20.60.24", "online"),
+        ("Access-Switch-05", "switch", "10.20.60.25", "online"),
+        ("App-Server-01", "server", "172.16.60.31", "online"),
+        ("Database-Server-02", "server", "172.16.60.32", "online"),
+        ("Backup-Server-03", "server", "172.16.60.33", "offline"),
+        ("File-Server-04", "server", "172.16.60.34", "online"),
+        ("Monitoring-Server-05", "server", "172.16.60.35", "online"),
+    ]
+    with factory.begin() as session:
+        assert seed_devices.seed_devices(session) == (15, 0)
+    with factory.begin() as session:
+        repository = SQLAlchemyDeviceRepository(session)
+        original = repository.list_devices()
+        assert [(device.name, device.device_type, device.ip_address, device.status) for device in original] == expected
+        assert seed_devices.seed_devices(session) == (0, 15)
+        assert repository.list_devices() == original
+        assert repository.list_alerts() == []
+
+
+def test_seed_preserves_existing_devices_and_skips_name_or_ip_collisions(temp_db):
+    _, factory = temp_db
+    with factory.begin() as session:
+        repository = SQLAlchemyDeviceRepository(session)
+        original = [
+            repository.add_device(DeviceCreate(name="Existing Device", device_type="server", ip_address="10.0.0.1"), device_id=100),
+            repository.add_device(DeviceCreate(name="Cisco-Core-Router-01", device_type="router", ip_address="10.0.0.2", status="offline"), device_id=200),
+            repository.add_device(DeviceCreate(name="Renamed Branch", device_type="switch", ip_address="192.168.60.12"), device_id=300),
+        ]
+    with factory.begin() as session:
+        assert seed_devices.seed_devices(session) == (13, 2)
+    with factory.begin() as session:
+        repository = SQLAlchemyDeviceRepository(session)
+        assert len(repository.list_devices()) == 16
+        for device in original:
+            assert repository.get_device(device.device_id) == device
+        assert all(device.device_id > 300 for device in repository.list_devices()[3:])
+        assert seed_devices.seed_devices(session) == (0, 15)
+
+
+def test_seed_main_reports_counts_and_commits(temp_db, monkeypatch, capsys):
+    engine, factory = temp_db
+    monkeypatch.setattr(seed_devices, "engine", engine)
+    monkeypatch.setattr(seed_devices, "SessionLocal", factory)
+
+    seed_devices.main()
+    assert "Inserted: 15; skipped: 0" in capsys.readouterr().out
+    seed_devices.main()
+    assert "Inserted: 0; skipped: 15" in capsys.readouterr().out
+    with factory() as session:
+        assert len(SQLAlchemyDeviceRepository(session).list_devices()) == 15
+
+
+def test_demo_alert_seed_is_idempotent_and_cleanup_is_scoped(temp_db):
+    _, factory = temp_db
+    with factory.begin() as session:
+        session.add_all([
+            DeviceRow(device_id=16, name="Demo Router", device_type="router", ip_address="10.0.0.16", status="online"),
+            DeviceRow(device_id=2, name="Demo Branch Router", device_type="router", ip_address="10.0.0.2", status="offline"),
+            DeviceRow(device_id=8, name="Demo Switch", device_type="switch", ip_address="10.0.0.8", status="offline"),
+            AlertRow(device_id=2, message="Existing non-demo alert", timestamp=datetime(2026, 1, 1)),
+        ])
+    with factory.begin() as session:
+        first_ids = seed_demo_alerts.seed_demo_alerts(session)
+    with factory.begin() as session:
+        assert seed_demo_alerts.seed_demo_alerts(session) == []
+        demo_rows = session.scalars(
+            select(AlertRow).where(AlertRow.message.startswith(seed_demo_alerts.DEMO_PREFIX))
+        ).all()
+        assert [row.id for row in demo_rows] == first_ids
+        assert len(demo_rows) == 4
+        assert sum(row.device_id == 16 for row in demo_rows) == 2
+        assert all(session.get(DeviceRow, device_id) is not None for device_id in (2, 8, 16))
+        assert seed_demo_alerts.cleanup_demo_alerts(session) == first_ids
+    with factory() as session:
+        alerts = session.scalars(select(AlertRow).order_by(AlertRow.id)).all()
+        assert [(row.device_id, row.message) for row in alerts] == [(2, "Existing non-demo alert")]
+        assert [device.device_id for device in session.scalars(select(DeviceRow).order_by(DeviceRow.device_id))] == [2, 8, 16]
+
+
+def test_demo_alert_seed_fails_without_modifying_alerts_when_device_missing(temp_db):
+    _, factory = temp_db
+    with factory.begin() as session:
+        session.add(DeviceRow(device_id=16, name="Only Device", device_type="router", ip_address="10.0.0.16", status="online"))
+    with factory.begin() as session:
+        with pytest.raises(ValueError, match="require existing device IDs"):
+            seed_demo_alerts.seed_demo_alerts(session)
+        assert session.scalar(select(func.count(AlertRow.id))) == 0
 
 def capture_netpulse_json():
     configure_logging()
@@ -126,6 +228,80 @@ def test_request_validation_returns_422(client: TestClient) -> None:
     assert invalid.status_code == 422
 
 
+@pytest.mark.parametrize(
+    ("payload", "field", "message"),
+    [
+        ({"device_type": "router", "ip_address": "192.168.1.1"}, "name", "Field required"),
+        ({"name": "", "device_type": "router", "ip_address": "192.168.1.1"}, "name", "at least 1 character"),
+        ({"name": "   ", "device_type": "router", "ip_address": "192.168.1.1"}, "name", "non-whitespace"),
+        ({"name": "x" * 101, "device_type": "router", "ip_address": "192.168.1.1"}, "name", "at most 100 characters"),
+        ({"name": "Router", "ip_address": "192.168.1.1"}, "device_type", "Field required"),
+        ({"name": "Router", "device_type": "printer", "ip_address": "192.168.1.1"}, "device_type", "router"),
+        ({"name": "Router", "device_type": "router"}, "ip_address", "Field required"),
+        ({"name": "Router", "device_type": "router", "ip_address": "999.1.1.1"}, "ip_address", "valid IPv4"),
+        ({"name": "Router", "device_type": "router", "ip_address": "::1"}, "ip_address", "valid IPv4"),
+        ({"name": "Router", "device_type": "router", "ip_address": "192.168.1.1", "status": "unknown"}, "status", "online"),
+    ],
+)
+def test_registration_validation_details(client: TestClient, payload, field, message) -> None:
+    response = client.post("/devices", json=payload)
+
+    assert response.status_code == 422
+    assert any(error["loc"][-1] == field and message in error["msg"] for error in response.json()["detail"])
+
+
+def test_registration_persists_and_preserves_duplicate_name_and_ip_policy(client: TestClient, temp_db) -> None:
+    payload = {"name": "Core Router", "device_type": "router", "ip_address": "192.168.1.1"}
+    first = client.post("/devices", json=payload, headers={"X-Request-ID": "registration-test"})
+    second = client.post("/devices", json=payload)
+
+    assert first.status_code == second.status_code == 201
+    assert first.headers["X-Request-ID"] == "registration-test"
+    assert first.json() == {"device_id": 1, **payload, "status": "online"}
+    assert second.json() == {"device_id": 2, **payload, "status": "online"}
+    _, factory = temp_db
+    with factory() as session:
+        assert [device.model_dump() for device in SQLAlchemyDeviceRepository(session).list_devices()] == [
+            first.json(), second.json()
+        ]
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:5173", "http://127.0.0.1:5173"])
+def test_vite_cors_registration_access(client: TestClient, origin: str) -> None:
+    preflight = client.options(
+        "/devices",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-request-id",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == origin
+
+    response = client.post(
+        "/devices",
+        json={"name": "Vite Router", "device_type": "router", "ip_address": "192.168.1.1"},
+        headers={"Origin": origin, "X-Request-ID": "vite-registration"},
+    )
+    assert response.status_code == 201
+    assert response.headers["access-control-allow-origin"] == origin
+    assert response.headers["access-control-expose-headers"] == "X-Request-ID"
+    assert response.headers["X-Request-ID"] == "vite-registration"
+
+
+def test_vite_cors_rejects_other_origins(client: TestClient) -> None:
+    response = client.options(
+        "/devices",
+        headers={
+            "Origin": "http://example.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert response.status_code == 400
+    assert "access-control-allow-origin" not in response.headers
+
+
 def test_health(client: TestClient) -> None:
     response = client.get("/health")
 
@@ -156,6 +332,89 @@ def test_device_crud(client: TestClient) -> None:
 
     missing = client.get(f"/devices/{device['device_id'] + 100}")
     assert missing.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_ids"),
+    [
+        ({}, [2, 5, 9]),
+        ({"status": "offline"}, [5, 9]),
+        ({"device_type": "router"}, [2, 9]),
+        ({"search": "CORE"}, [2, 5]),
+        ({"search": "10.20.0.9"}, [9]),
+        ({"status": "offline", "device_type": "router", "search": "edge"}, [9]),
+        ({"search": "missing"}, []),
+        ({"limit": 2}, [2, 5]),
+        ({"limit": 1, "offset": 1}, [5]),
+        ({"status": "offline", "limit": 1, "offset": 1}, [9]),
+        ({"offset": 1}, [5]),
+        ({"offset": 10}, []),
+        ({"limit": 100, "offset": 0}, [2, 5, 9]),
+    ],
+)
+def test_list_devices_filters_and_pagination(client, temp_db, monkeypatch, params, expected_ids):
+    _, factory = temp_db
+    with factory.begin() as session:
+        session.add_all([
+            DeviceRow(device_id=9, name="Edge Router", device_type="router", ip_address="10.20.0.9", status="offline"),
+            DeviceRow(device_id=2, name="Core Router", device_type="router", ip_address="10.20.0.2", status="online"),
+            DeviceRow(device_id=5, name="Core Server", device_type="server", ip_address="10.20.0.5", status="offline"),
+        ])
+    monkeypatch.setattr(device_service, "DEFAULT_PAGE_SIZE", 1, raising=False)
+    stream = capture_netpulse_json()
+
+    response = client.get("/devices", params=params, headers={"X-Request-ID": "device-list-test"})
+
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)
+    assert [device["device_id"] for device in response.json()] == expected_ids
+    assert response.headers["X-Request-ID"] == "device-list-test"
+    events = [json.loads(line) for line in stream.getvalue().splitlines() if line.startswith("{")]
+    assert any(event.get("event") == "request_completed" and event.get("request_id") == "device-list-test" for event in events)
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_ids"),
+    [
+        ({"status": "online"}, [1, 3]),
+        ({"status": "offline"}, [2]),
+        ({"device_type": "router"}, [1]),
+        ({"device_type": "switch"}, [2]),
+        ({"device_type": "server"}, [3]),
+        ({"status": "offline", "device_type": "switch", "search": "10.20"}, [2]),
+        ({"status": "online", "device_type": "switch"}, []),
+    ],
+)
+def test_list_devices_all_status_and_type_filters(client, temp_db, params, expected_ids):
+    _, factory = temp_db
+    with factory.begin() as session:
+        session.add_all([
+            DeviceRow(device_id=3, name="Server", device_type="server", ip_address="10.20.0.3", status="online"),
+            DeviceRow(device_id=1, name="Router", device_type="router", ip_address="10.20.0.1", status="online"),
+            DeviceRow(device_id=2, name="Switch", device_type="switch", ip_address="10.20.0.2", status="offline"),
+        ])
+
+    response = client.get("/devices", params=params)
+
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)
+    assert [device["device_id"] for device in response.json()] == expected_ids
+
+
+@pytest.mark.parametrize("params", [{"status": "unknown"}, {"device_type": "printer"}])
+def test_list_devices_rejects_invalid_filters(client, params):
+    response = client.get("/devices", params=params)
+
+    assert response.status_code == 422
+    assert "X-Request-ID" in response.headers
+
+
+@pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 101}, {"offset": -1}])
+def test_list_devices_rejects_invalid_pagination(client, params):
+    response = client.get("/devices", params=params)
+
+    assert response.status_code == 422
+    assert "X-Request-ID" in response.headers
 
 
 def test_device_create_defaults_to_online() -> None:
@@ -616,6 +875,108 @@ def test_sqlalchemy_repository_contract(temp_db) -> None:
         assert repository.delete(20) == updated
         session.commit()
         assert repository.get_device(20) is None
+
+
+def test_sqlalchemy_device_analytics_queries(temp_db) -> None:
+    _, factory = temp_db
+    with factory.begin() as session:
+        session.add_all([
+            DeviceRow(device_id=1, name="Router", device_type="router", ip_address="10.0.0.1", status="online"),
+            DeviceRow(device_id=2, name="Switch", device_type="switch", ip_address="10.0.0.2", status="offline"),
+            DeviceRow(device_id=3, name="Server", device_type="server", ip_address="10.0.0.3", status="online"),
+            DeviceRow(device_id=4, name="Second Router", device_type="router", ip_address="10.0.0.4", status="online"),
+            AlertRow(id=1, device_id=1, message="older", timestamp=datetime(2026, 1, 1)),
+            AlertRow(id=2, device_id=1, message="tied first", timestamp=datetime(2026, 1, 2)),
+            AlertRow(id=3, device_id=1, message="tied latest", timestamp=datetime(2026, 1, 2)),
+            AlertRow(id=4, device_id=2, message="switch alert", timestamp=datetime(2026, 1, 3)),
+            AlertRow(id=5, device_id=999, message="orphan", timestamp=datetime(2026, 1, 4)),
+            AlertRow(id=6, device_id=1, message="higher ID but older", timestamp=datetime(2025, 1, 1)),
+        ])
+    with factory() as session:
+        analytics = SQLAlchemyDeviceRepository(session).get_device_analytics()
+        assert (analytics.total_devices, analytics.online_count, analytics.offline_count) == (4, 3, 1)
+        assert [(group.device_type, group.status, group.count) for group in analytics.counts_by_type_and_status] == [
+            ("router", "online", 2), ("server", "online", 1), ("switch", "offline", 1)
+        ]
+        assert analytics.total_alerts == 6
+        assert [(item.device_id, item.alert_count) for item in analytics.alert_counts_per_device] == [(1, 4), (2, 1), (3, 0), (4, 0)]
+        assert [(item.device_id, item.alert_count) for item in analytics.repeated_alert_devices] == [(1, 4)]
+        assert [(item.device_id, item.alert_id, item.message) for item in analytics.latest_alerts] == [
+            (2, 4, "switch alert"), (1, 3, "tied latest")
+        ]
+
+
+def test_device_analytics_endpoint_empty(client: TestClient) -> None:
+    response = client.get("/analytics/devices", headers={"X-Request-ID": "analytics-empty"})
+
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == "analytics-empty"
+    assert response.json() == {
+        "total_devices": 0,
+        "online_count": 0,
+        "offline_count": 0,
+        "counts_by_type_and_status": [],
+        "total_alerts": 0,
+        "alert_counts_per_device": [],
+        "repeated_alert_devices": [],
+        "latest_alerts": [],
+    }
+
+
+def test_device_analytics_endpoint_with_only_orphan_alerts(client: TestClient, temp_db) -> None:
+    _, factory = temp_db
+    with factory.begin() as session:
+        session.add(AlertRow(device_id=999, message="orphan", timestamp=datetime(2026, 1, 1)))
+
+    response = client.get("/analytics/devices")
+
+    assert response.status_code == 200
+    assert response.json()["total_devices"] == 0
+    assert response.json()["total_alerts"] == 1
+    assert response.json()["alert_counts_per_device"] == []
+    assert response.json()["repeated_alert_devices"] == []
+    assert response.json()["latest_alerts"] == []
+
+
+def test_device_analytics_endpoint_is_read_only(client: TestClient, temp_db) -> None:
+    _, factory = temp_db
+    with factory.begin() as session:
+        session.add_all([
+            DeviceRow(device_id=1, name="Router", device_type="router", ip_address="10.0.0.1", status="offline"),
+            DeviceRow(device_id=2, name="Server", device_type="server", ip_address="10.0.0.2", status="online"),
+            AlertRow(id=1, device_id=1, message="first", timestamp=datetime(2026, 1, 1)),
+            AlertRow(id=2, device_id=1, message="latest", timestamp=datetime(2026, 1, 2)),
+        ])
+    before_devices = client.get("/devices").json()
+    before_alerts = client.get("/alerts").json()
+    stream = capture_netpulse_json()
+
+    response = client.get("/analytics/devices", headers={"X-Request-ID": "analytics-read"})
+
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == "analytics-read"
+    assert response.json() == {
+        "total_devices": 2,
+        "online_count": 1,
+        "offline_count": 1,
+        "counts_by_type_and_status": [
+            {"device_type": "router", "status": "offline", "count": 1},
+            {"device_type": "server", "status": "online", "count": 1},
+        ],
+        "total_alerts": 2,
+        "alert_counts_per_device": [
+            {"device_id": 1, "name": "Router", "alert_count": 2},
+            {"device_id": 2, "name": "Server", "alert_count": 0},
+        ],
+        "repeated_alert_devices": [{"device_id": 1, "name": "Router", "alert_count": 2}],
+        "latest_alerts": [
+            {"alert_id": 2, "device_id": 1, "name": "Router", "message": "latest", "timestamp": "2026-01-02T00:00:00"}
+        ],
+    }
+    assert client.get("/devices").json() == before_devices
+    assert client.get("/alerts").json() == before_alerts
+    events = [json.loads(line) for line in stream.getvalue().splitlines() if line.startswith("{")]
+    assert any(event.get("event") == "request_completed" and event.get("request_id") == "analytics-read" for event in events)
 
 
 def test_sqlalchemy_duplicate_and_missing_errors(temp_db) -> None:

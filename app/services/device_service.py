@@ -1,11 +1,16 @@
+from __future__ import annotations
+
+import os
+
 import structlog
 
 from app.events import DeviceEvent, create_offline_alert, device_events
-from app.models import AlertResponse, DeviceCreate, DeviceResponse, DeviceSummary, StatusUpdate
-from app.repositories.contracts import DeviceRepository
+from app.models import AlertResponse, DeviceAnalytics, DeviceCreate, DeviceResponse, DeviceSummary, StatusUpdate
+from app.repositories.contracts import DeviceAnalyticsRepository, DeviceRepository
 
 
 logger = structlog.get_logger("netpulse.service")
+DEFAULT_PAGE_SIZE = int(os.environ.get("DEFAULT_PAGE_SIZE", "20"))
 
 
 class DeviceAlreadyExistsError(Exception):
@@ -14,6 +19,14 @@ class DeviceAlreadyExistsError(Exception):
 
 class DeviceNotFoundError(Exception):
     pass
+
+
+class DeviceAnalyticsService:
+    def __init__(self, repository: DeviceAnalyticsRepository) -> None:
+        self._repository = repository
+
+    def get_device_analytics(self) -> DeviceAnalytics:
+        return self._repository.get_device_analytics()
 
 
 class DeviceService:
@@ -99,8 +112,30 @@ class DeviceService:
         )
         return device
 
-    def list_devices(self) -> list[DeviceResponse]:
-        return self.list()
+    def list_devices(
+        self,
+        status: str | None = None,
+        device_type: str | None = None,
+        search: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> list[DeviceResponse]:
+        devices = self.list()
+        if status is not None:
+            devices = [device for device in devices if device.status == status]
+        if device_type is not None:
+            devices = [device for device in devices if device.device_type == device_type]
+        if search is not None:
+            term = search.casefold()
+            devices = [
+                device for device in devices
+                if term in device.name.casefold() or term in device.ip_address.casefold()
+            ]
+        devices.sort(key=lambda device: device.device_id)
+        if offset is not None and limit is None:
+            limit = DEFAULT_PAGE_SIZE
+        start = offset or 0
+        return devices[start:] if limit is None else devices[start:start + limit]
 
     def get_device(self, device_id: int) -> DeviceResponse:
         return self.get(device_id)

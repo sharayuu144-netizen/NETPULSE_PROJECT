@@ -2,10 +2,11 @@ from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import Depends, FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from fastapi.responses import JSONResponse
 
-from app.routes.devices import alerts_router, router as devices_router
+from app.routes.devices import alerts_router, analytics_router, router as devices_router
 from app.db.database import Base, engine, get_session
 from app.db import models as db_models  # noqa: F401
 from app.logging_config import configure_logging
@@ -21,8 +22,16 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Netpulse", version="1.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Content-Type", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
+)
 app.include_router(devices_router)
 app.include_router(alerts_router)
+app.include_router(analytics_router)
 app.middleware("http")(request_id_middleware)
 
 exception_logger = structlog.get_logger("netpulse.exception")

@@ -28,6 +28,13 @@ class DeviceCreate(BaseModel):
     ip_address: str
     status: DeviceStatus = "online"
 
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("name must contain non-whitespace characters")
+        return value
+
     @field_validator("ip_address")
     @classmethod
     def validate_ipv4(cls, value: str) -> str:
@@ -72,3 +79,34 @@ class DeviceSummary(BaseModel):
     online_count: int
     offline_count: int
     device_types: list[DeviceType]
+
+
+class DeviceTypeStatusCount(BaseModel):
+    device_type: DeviceType
+    status: DeviceStatus
+    count: int
+
+
+class DeviceAlertCount(BaseModel):
+    device_id: int
+    name: str
+    alert_count: int
+
+
+class LatestDeviceAlert(BaseModel):
+    alert_id: int
+    device_id: int
+    name: str
+    message: str
+    timestamp: datetime
+
+
+class DeviceAnalytics(BaseModel):
+    total_devices: int
+    online_count: int
+    offline_count: int
+    counts_by_type_and_status: list[DeviceTypeStatusCount]
+    total_alerts: int
+    alert_counts_per_device: list[DeviceAlertCount]
+    repeated_alert_devices: list[DeviceAlertCount]
+    latest_alerts: list[LatestDeviceAlert]

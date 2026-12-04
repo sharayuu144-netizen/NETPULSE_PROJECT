@@ -11,6 +11,72 @@ uvicorn app.main:app --reload
 
 Open `http://127.0.0.1:8000/docs` for the API documentation.
 
+## Device Registration
+
+`POST /devices` requires `name` (1 to 100 characters, not whitespace-only),
+`device_type` (`router`, `switch`, or `server`), and an IPv4 `ip_address`.
+`status` is optional and defaults to `online`; it can also be `offline`.
+Successful requests return 201 with the assigned `device_id` and device fields;
+invalid requests return 422 with validation details. Device IDs are unique, but
+the API permits repeated names and IP addresses; the seed script separately
+skips existing names or IP addresses.
+
+Direct browser requests are allowed from the default Vite development origins
+`http://localhost:5173` and `http://127.0.0.1:5173`. `X-Request-ID` can be
+sent and read by the browser. Other origins require a proxy or CORS configuration.
+
+## Device Listing
+
+`GET /devices` returns a JSON list sorted by `device_id`. Optional `status` and
+`device_type` filters use the values accepted by device creation. `search` matches
+name or IP address by case-insensitive substring; filters can be combined.
+
+`limit` accepts 1 through 100 and `offset` accepts nonnegative integers. Omitting
+both returns all matches. Supplying `offset` without `limit` uses
+`DEFAULT_PAGE_SIZE`, configured through the environment (default: 20). Explicit
+`offset=0` also uses this default when `limit` is omitted.
+
+## Device Analytics
+
+`GET /analytics/devices` returns device totals, counts grouped by device type
+and status, total alerts, alert counts for every device, devices with at least
+two alerts, and the latest alert for each device with an alert. Groups are
+ordered by type and status, device counts by ID, repeated devices by descending
+alert count then ID, and latest alerts by descending timestamp then alert ID.
+When timestamps match, the alert with the greater ID is considered latest.
+
+The alert table has no foreign-key constraint, so `total_alerts` includes orphan
+alerts, while per-device counts and latest alerts include only existing devices.
+Devices without alerts have a count of zero. Empty databases return zero totals
+and empty lists. The endpoint only reads data and preserves `X-Request-ID`.
+
+## Demo Alerts
+
+After backing up `netpulse.db`, run `python scripts/seed_demo_alerts.py` to add
+four clearly marked Hands-on 7 demo alerts for existing devices. Re-running the
+command does not duplicate them. To remove only these demo alerts, run
+`python scripts/seed_demo_alerts.py --cleanup`; cleanup matches the dedicated
+`DEMO ALERT [NETPULSE HANDS-ON 7]:` message prefix and leaves other alerts and
+all device rows unchanged.
+
+## Seed Devices
+
+From the project root, with the application dependencies installed, run:
+
+```bash
+python scripts/seed_devices.py
+```
+
+This inserts the supplied 15 demo devices into the application's existing
+`netpulse.db` using its configured session and creation service. IDs are assigned
+by the existing repository, and the supplied statuses are accepted on creation.
+An existing exact name or IP address causes that row to be skipped, without
+changing the existing device. All inserts commit in one transaction. The script
+reports inserted/skipped counts; on an empty database, the first run reports
+`Inserted: 15; skipped: 0` and subsequent runs report `Inserted: 0; skipped: 15`.
+Run one seed process at a time; names and IP addresses have no database uniqueness
+constraints. Existing tables and records are never reset or deleted.
+
 ## ASGI and SQLAlchemy
 
 Uvicorn is the ASGI server and `app.main:app` is the FastAPI ASGI application. ASGI supports async endpoints, including the simulated device probe.
