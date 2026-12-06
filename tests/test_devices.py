@@ -21,6 +21,8 @@ from app.db.models import DeviceRow, AlertRow
 from app.repositories import InMemoryDeviceRepository
 from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
 from app.routes.devices import get_device_service
+from app.auth import get_current_user, require_admin
+from app.db.models import UserRow
 from app.services.probe import simulate_device_probe
 from app.logging_config import configure_logging, redact_sensitive_fields
 from app.middleware.request_id import request_id_middleware
@@ -180,6 +182,12 @@ def client(temp_db):
             session.close()
 
     app.dependency_overrides[get_session] = get_test_session
+
+    def get_test_user():
+        return UserRow(id=1, username="test-admin", hashed_password="test", role="admin", is_active=True)
+
+    app.dependency_overrides[get_current_user] = get_test_user
+    app.dependency_overrides[require_admin] = get_test_user
 
     yield TestClient(app)
 

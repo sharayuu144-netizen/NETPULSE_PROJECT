@@ -106,3 +106,27 @@ Application events are emitted as one JSON object per line. Common fields includ
 Use `INFO` for successful workflow and request completion events, `WARNING` for handled domain errors, and `ERROR` for unexpected exceptions. Never log whole request bodies, passwords, tokens, authorization values, personal data, or secret-bearing connection URLs.
 
 Sensitive processor fields named `password`, `token`, `api_key`, `authorization`, and `secret` are redacted as `***`, case-insensitively. Redaction is a last-resort safety net; developers must still avoid sensitive structures and whole-body logging.
+
+## Authentication and demo accounts
+
+Copy `.env.example` to `.env`, set `JWT_SECRET_KEY`, `DEMO_ADMIN_PASSWORD`, and `DEMO_VIEWER_PASSWORD`, and keep `.env` uncommitted. The JWT signing secret is generated locally if absent. Passwords must be at least 12 characters and are stored only as Argon2 hashes.
+
+```bash
+python -m scripts.seed_users
+python -m scripts.seed_users
+python -m pytest -q
+cd frontend
+npm run build
+npm run dev
+```
+
+The first seed inserts missing `admin` and `viewer` users. The second seed skips both existing usernames without changing passwords or hashes. Start the API with port 8001 and the React app with port 5173:
+
+```bash
+./.venv/bin/python -m uvicorn app.main:app --reload --port 8001
+cd frontend && npm run dev
+```
+
+Live routes: `POST /auth/login`, `GET /auth/me`, public `GET /health`, protected data routes, admin-only `POST /devices`, and admin-only `PATCH /devices/{device_id}/status`. React stores the JWT and profile only in memory. A browser refresh therefore requires login again.
+
+See `SECURITY_ASSESSMENT.md` for the current control assessment and residual limitations.

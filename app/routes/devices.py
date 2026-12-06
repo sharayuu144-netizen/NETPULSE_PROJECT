@@ -1,4 +1,7 @@
 from fastapi import APIRouter, Depends, Query, status
+
+from app.auth import get_current_user, require_admin
+from app.db.models import UserRow
 from sqlalchemy.orm import Session
 
 from app.models import AlertResponse, DeviceAnalytics, DeviceCreate, DeviceResponse, DeviceStatus, DeviceSummary, DeviceType, StatusUpdate
@@ -28,6 +31,7 @@ def get_analytics_service(
 @analytics_router.get("/devices", response_model=DeviceAnalytics)
 def get_device_analytics(
     service: DeviceAnalyticsService = Depends(get_analytics_service),
+    user: UserRow = Depends(get_current_user),
 ) -> DeviceAnalytics:
     return service.get_device_analytics()
 
@@ -35,6 +39,7 @@ def get_device_analytics(
 @router.get("", response_model=list[DeviceResponse])
 def list_devices(
     service: DeviceService = Depends(get_device_service),
+    user: UserRow = Depends(get_current_user),
     status: DeviceStatus | None = None,
     device_type: DeviceType | None = None,
     search: str | None = None,
@@ -47,7 +52,10 @@ def list_devices(
 
 
 @router.get("/summary", response_model=DeviceSummary)
-def get_device_summary(service: DeviceService = Depends(get_device_service)) -> DeviceSummary:
+def get_device_summary(
+    service: DeviceService = Depends(get_device_service),
+    user: UserRow = Depends(get_current_user),
+) -> DeviceSummary:
     return service.get_device_summary()
 
 
@@ -55,6 +63,7 @@ def get_device_summary(service: DeviceService = Depends(get_device_service)) -> 
 async def probe_device(
     device_id: int,
     service: DeviceService = Depends(get_device_service),
+    user: UserRow = Depends(get_current_user),
 ) -> dict[str, str | bool]:
     service.get_device(device_id)
     return await simulate_device_probe(str(device_id))
@@ -68,6 +77,7 @@ async def probe_device(
 def get_device(
     device_id: int,
     service: DeviceService = Depends(get_device_service),
+    user: UserRow = Depends(get_current_user),
 ) -> DeviceResponse:
     return service.get_device(device_id)
 
@@ -81,6 +91,7 @@ def get_device(
 def create_device(
     payload: DeviceCreate,
     service: DeviceService = Depends(get_device_service),
+    user: UserRow = Depends(require_admin),
 ) -> DeviceResponse:
     return service.create_device(payload)
 
@@ -94,10 +105,14 @@ def update_device_status(
     device_id: int,
     payload: StatusUpdate,
     service: DeviceService = Depends(get_device_service),
+    user: UserRow = Depends(require_admin),
 ) -> DeviceResponse:
     return service.update_device(device_id, payload)
 
 
 @alerts_router.get("/alerts", response_model=list[AlertResponse])
-def list_alerts(service: DeviceService = Depends(get_device_service)) -> list[AlertResponse]:
+def list_alerts(
+    service: DeviceService = Depends(get_device_service),
+    user: UserRow = Depends(get_current_user),
+) -> list[AlertResponse]:
     return service.list_alerts()
